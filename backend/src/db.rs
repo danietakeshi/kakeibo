@@ -163,6 +163,15 @@ SELECT 'Pagamento recebido no cartão (padrão)', 11, 'regex',
        '^PAGAMENTO\W*(RECEBIDO|EFETUADO)|^PAGTO\W*(RECEBIDO|EFETUADO)', 'credit', id
 FROM categories WHERE name = 'Pagamento de fatura' AND parent_id IS NULL;
 "#,
+    // 4: regra padrão de pagamento no cartão também pega o débito em conta
+    //    ("PAGTO. POR DEB EM C/C" no Bradesco, "PAGAMENTO DEB AUTOMATIC" no Itaú).
+    //    Só altera a regra se ela ainda estiver como veio de fábrica.
+    r#"
+UPDATE classification_rules
+   SET pattern = '^(PAGAMENTO|PAGTO)\.?\W*(RECEBIDO|EFETUADO|POR\W*DEB|DEB\W*AUTOM)'
+ WHERE name = 'Pagamento recebido no cartão (padrão)'
+   AND pattern = '^PAGAMENTO\W*(RECEBIDO|EFETUADO)|^PAGTO\W*(RECEBIDO|EFETUADO)';
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

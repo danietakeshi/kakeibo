@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1 — 2026-12-17
+
+Ajustes com faturas reais.
+
+- Leitor dedicado para o extrato do app Bradesco Cartões (descrições quebradas em duas linhas, colunas de moeda e cotação, extrato em aberto sem vencimento).
+- Parcelas lançadas no mês em que caem (a fatura mostra a data da compra original).
+- Campo de senha para PDFs protegidos pelo banco.
+- Mensagem clara para PDFs sem texto (gerados por "Imprimir como PDF" ou escaneados).
+- Pagamento da fatura anterior fica fora da soma da fatura; regra padrão reconhece "PAGTO. POR DEB EM C/C" e "PAGAMENTO DEB AUTOMATIC".
+- Ferramenta de diagnóstico: `cargo run --example pdftext -- fatura.pdf [senha]`.
+
 ## 0.1.0 — 2026-12-17
 
 Primeira versão.

@@ -1041,9 +1041,11 @@ async fn apply_rules(State(db): State<Db>, Json(input): Json<ApplyInput>) -> Api
 // ---------- Fatura em PDF ----------
 
 /// Multipart: `file` (PDF), `account_id` (cartão existente) ou `card_name`
-/// (cria um cartão novo) e, opcionalmente, `due_date` (AAAA-MM-DD).
+/// (cria um cartão novo) e, opcionalmente, `due_date` (AAAA-MM-DD) e
+/// `password` (senha do PDF, quando o banco protege o arquivo).
 async fn import_card_pdf(State(db): State<Db>, mut mp: Multipart) -> ApiResult<invoice::InvoiceSummary> {
-    let (mut file, mut filename, mut account_id, mut card_name, mut due) = (None, None, None, None, None);
+    let (mut file, mut filename, mut account_id, mut card_name, mut due, mut password) =
+        (None, None, None, None, None, None);
     while let Some(field) = mp.next_field().await.map_err(|e| ApiError::BadRequest(e.to_string()))? {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
@@ -1064,6 +1066,7 @@ async fn import_card_pdf(State(db): State<Db>, mut mp: Multipart) -> ApiResult<i
                 )
             }
             "card_name" => card_name = Some(text),
+            "password" => password = Some(text),
             "due_date" => {
                 due = Some(
                     chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d")
@@ -1081,7 +1084,7 @@ async fn import_card_pdf(State(db): State<Db>, mut mp: Multipart) -> ApiResult<i
     // Extrair texto do PDF pode demorar; fora do lock.
     let text = tokio::task::spawn_blocking({
         let bytes = file.clone();
-        move || invoice::extract_text(&bytes)
+        move || invoice::extract_text(&bytes, password.as_deref())
     })
     .await
     .map_err(|e| ApiError::BadRequest(e.to_string()))??;

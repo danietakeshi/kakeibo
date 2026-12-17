@@ -10,7 +10,7 @@ use crate::import::institution_name;
 use crate::installments;
 use crate::ofx::parse_amount_cents;
 use crate::rules;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Months, NaiveDate};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -27,6 +27,13 @@ pub enum InvoiceError {
     NoDueDate,
     #[error("{0}")]
     Invalid(String),
+    #[error("PDF protegido: {0}")]
+    Password(String),
+    #[error(
+        "este PDF não tem texto, só desenho (acontece com o Imprimir como PDF e com faturas escaneadas). \
+         Use o PDF original baixado do app ou do site do banco; se ele tiver senha, informe a senha"
+    )]
+    NoText,
     #[error(transparent)]
     Db(#[from] rusqlite::Error),
 }
@@ -41,21 +48,38 @@ pub struct InvoiceItem {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ParsedInvoice {
+    /// Qual leitor reconheceu o arquivo ("bradesco" ou "generico").
+    pub layout: &'static str,
+    /// Vencimento; numa fatura em aberto sem vencimento, a data de emissão.
     pub due_date: Option<NaiveDate>,
     pub total_cents: Option<i64>,
     pub items: Vec<InvoiceItem>,
 }
 
+const AMOUNT: &str = r"\d{1,3}(?:\.\d{3})*,\d{2}";
+
 static ITEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|\s)(\d{2})/(\d{2})(?:/\d{2,4})?\s+(.+?)\s+(-\s?)?(?:R\$\s?)?(-\s?)?(\d{1,3}(?:\.\d{3})*,\d{2})(\s?-)?(?:\s|$)")
-        .unwrap()
+    Regex::new(&format!(
+        r"(?:^|\s)(\d{{2}})/(\d{{2}})(?:/\d{{2,4}})?\s+(.+?)\s+(-\s?)?(?:R\$\s?)?(-\s?)?({AMOUNT})(\s?-)?(?:\s|$)"
+    ))
+    .unwrap()
+});
+/// Bradesco (app Bradesco Cartões): "DD/MM HISTÓRICO BRL <orig> <US$> R$ <cotação> <R$>".
+static BRADESCO_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^(\d{{2}})/(\d{{2}})\s+(.+?)\s+([A-Z]{{3}})\s+-?{AMOUNT}\s+-?{AMOUNT}\s+R\$\s+-?{AMOUNT}\s+(-?)({AMOUNT})$"
+    ))
+    .unwrap()
 });
 static DUE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)venc\w*\W{0,20}?(?:em\W*)?(\d{2})/(\d{2})/(\d{2,4})").unwrap());
+/// Data de emissão/consulta, usada quando não há vencimento (fatura em aberto).
+static ISSUED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:data|emiss[aã]o)\W{0,5}(\d{2})/(\d{2})/(\d{4})").unwrap());
 static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:total\s+(?:desta|da)\s+fatura|valor\s+total(?:\s+da\s+fatura)?|total\s+a\s+pagar)\W{0,30}?(?:R\$\s?)?(\d{1,3}(?:\.\d{3})*,\d{2})",
-    )
+    Regex::new(&format!(
+        r"(?i)(?:total\s+(?:desta|da)\s+fatura|valor\s+total(?:\s+da\s+fatura)?|total\s+a\s+pagar)[^\d\n]{{0,40}}?({AMOUNT})"
+    ))
     .unwrap()
 });
 /// Linhas de resumo que parecem lançamento mas não são.
@@ -63,73 +87,188 @@ static SKIP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(total|subtotal|saldo|limite|pagamento\s+m[ií]nimo|vencimento|fechamento|encargos\s+m[aá]x)")
         .unwrap()
 });
+/// Pagamento da fatura anterior (fica fora da soma desta fatura).
+static PAYMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bPAG(AMENTO|TO)\b").unwrap());
 static CREDIT_WORDS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(PAGAMENTO|ESTORNO|CR[EÉ]DITO|DEVOLU|REEMBOLSO|CASHBACK)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)\b(PAGAMENTO|PAGTO|ESTORNO|CR[EÉ]DITO|DEVOLU|REEMBOLSO|CASHBACK)").unwrap());
 
-fn year_for(month: u32, due: NaiveDate) -> i32 {
-    // Lançamentos de meses "depois" do vencimento são do ano anterior
-    // (ex.: compra em 15/12 numa fatura que vence em 10/01).
-    if month > due.month() {
-        due.year() - 1
-    } else {
-        due.year()
+fn date_from(c: &regex::Captures, d: usize, m: usize, y: usize) -> Option<NaiveDate> {
+    let year: i32 = c[y].parse().ok()?;
+    let year = if year < 100 { 2000 + year } else { year };
+    NaiveDate::from_ymd_opt(year, c[m].parse().ok()?, c[d].parse().ok()?)
+}
+
+/// Data de lançamento de um item da fatura.
+///
+/// A fatura mostra só dia/mês. O ano é escolhido para que a data fique
+/// antes da data de referência (vencimento). Parcelas vêm com a data da
+/// compra original ("20/03 LOJA 9/10" numa fatura de dezembro): a parcela
+/// é lançada no mês em que caiu (compra + n−1 meses), para o gasto
+/// aparecer no mês certo do painel.
+fn item_date(day: u32, month: u32, reference: NaiveDate, installment: Option<u32>) -> Option<NaiveDate> {
+    let limit = reference + chrono::Days::new(10);
+    let recent = reference - chrono::Days::new(75);
+    let years = [
+        reference.year(),
+        reference.year() - 1,
+        reference.year() - 2,
+        reference.year() - 3,
+    ];
+    let shift = installment.unwrap_or(1).saturating_sub(1);
+    if shift > 0 {
+        // Data da compra original: a parcela tem de cair perto desta fatura.
+        for year in years {
+            let Some(purchase) = NaiveDate::from_ymd_opt(year, month, day) else {
+                continue;
+            };
+            let posted = purchase.checked_add_months(Months::new(shift))?;
+            if posted <= limit && posted >= recent {
+                return Some(posted);
+            }
+        }
     }
+    // Data já é a do lançamento: o ano mais recente que não passa da referência.
+    years
+        .into_iter()
+        .filter_map(|y| NaiveDate::from_ymd_opt(y, month, day))
+        .find(|d| *d <= limit)
+}
+
+fn clean(desc: &str) -> String {
+    desc.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn push_item(
+    items: &mut Vec<InvoiceItem>,
+    day: u32,
+    month: u32,
+    desc: &str,
+    value: i64,
+    credit: bool,
+    reference: NaiveDate,
+) {
+    let desc = clean(desc);
+    if SKIP.is_match(&desc) || desc.len() < 2 {
+        return;
+    }
+    let installment = installments::detect(&desc, true).map(|d| d.number);
+    let Some(date) = item_date(day, month, reference, installment) else {
+        return;
+    };
+    let credit = credit || CREDIT_WORDS.is_match(&desc);
+    items.push(InvoiceItem {
+        date,
+        description: desc,
+        amount_cents: if credit { value } else { -value },
+    });
+}
+
+/// Layout genérico: "DD/MM DESCRIÇÃO [nn/mm] VALOR", inclusive duas colunas.
+fn parse_generic(text: &str, reference: NaiveDate) -> Vec<InvoiceItem> {
+    let mut items = Vec::new();
+    for line in text.lines() {
+        for c in ITEM.captures_iter(line.trim()) {
+            let (Ok(day), Ok(month)) = (c[1].parse::<u32>(), c[2].parse::<u32>()) else {
+                continue;
+            };
+            let Ok(value) = parse_amount_cents(&c[6]) else { continue };
+            let negative = c.get(4).is_some() || c.get(5).is_some() || c.get(7).is_some();
+            push_item(&mut items, day, month, &c[3], value, negative, reference);
+        }
+    }
+    items
+}
+
+fn is_bradesco(text: &str) -> bool {
+    text.contains("Bradesco") && text.contains("BRL")
+}
+
+/// Bradesco: cada lançamento é um bloco separado por linha em branco, e a
+/// descrição longa quebra em duas linhas ("SAMSUNG PARQUE DOM\nPED 9/10 BRL…").
+fn parse_bradesco(text: &str, reference: NaiveDate) -> Vec<InvoiceItem> {
+    let mut items = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !cur.is_empty() {
+                blocks.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        // "PLUGCITARIOS S 7" + "/10" -> "S 7/10"
+        if !cur.is_empty() && !line.starts_with('/') && !cur.ends_with('/') {
+            cur.push(' ');
+        }
+        cur.push_str(line);
+    }
+    if !cur.is_empty() {
+        blocks.push(cur);
+    }
+    for b in blocks {
+        let b = clean(&b);
+        let Some(c) = BRADESCO_ITEM.captures(&b) else { continue };
+        let (Ok(day), Ok(month)) = (c[1].parse::<u32>(), c[2].parse::<u32>()) else {
+            continue;
+        };
+        let Ok(value) = parse_amount_cents(&c[6]) else { continue };
+        push_item(&mut items, day, month, &c[3], value, !c[5].is_empty(), reference);
+    }
+    items
 }
 
 /// Lê o texto já extraído do PDF.
 pub fn parse_text(text: &str, due_override: Option<NaiveDate>) -> Result<ParsedInvoice, InvoiceError> {
-    let due = due_override.or_else(|| {
-        DUE.captures(text).and_then(|c| {
-            let y: i32 = c[3].parse().ok()?;
-            let y = if y < 100 { 2000 + y } else { y };
-            NaiveDate::from_ymd_opt(y, c[2].parse().ok()?, c[1].parse().ok()?)
-        })
-    });
+    let reference = due_override
+        .or_else(|| DUE.captures(text).and_then(|c| date_from(&c, 1, 2, 3)))
+        .or_else(|| ISSUED.captures(text).and_then(|c| date_from(&c, 1, 2, 3)))
+        .ok_or(InvoiceError::NoDueDate)?;
     let total = TOTAL.captures(text).and_then(|c| parse_amount_cents(&c[1]).ok());
-    let Some(due) = due else {
-        return Err(InvoiceError::NoDueDate);
+    let (layout, items) = if is_bradesco(text) {
+        ("bradesco", parse_bradesco(text, reference))
+    } else {
+        ("generico", parse_generic(text, reference))
     };
-    let mut items = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        for c in ITEM.captures_iter(line) {
-            let desc = c[3].trim();
-            if SKIP.is_match(desc) || desc.len() < 2 {
-                continue;
-            }
-            let (Ok(day), Ok(month)) = (c[1].parse::<u32>(), c[2].parse::<u32>()) else {
-                continue;
-            };
-            let Some(date) = NaiveDate::from_ymd_opt(year_for(month, due), month, day) else {
-                continue;
-            };
-            let Ok(value) = parse_amount_cents(&c[6]) else { continue };
-            let negative_sign = c.get(4).is_some() || c.get(5).is_some() || c.get(7).is_some();
-            let credit = negative_sign || CREDIT_WORDS.is_match(desc);
-            items.push(InvoiceItem {
-                date,
-                description: desc.split_whitespace().collect::<Vec<_>>().join(" "),
-                amount_cents: if credit { value } else { -value },
-            });
-        }
-    }
     if items.is_empty() {
         return Err(InvoiceError::NoItems);
     }
     Ok(ParsedInvoice {
-        due_date: Some(due),
+        layout,
+        due_date: Some(reference),
         total_cents: total,
         items,
     })
 }
 
-/// Extrai o texto do PDF. Bibliotecas de PDF podem entrar em pânico com
-/// arquivos fora do padrão; isso vira um erro comum.
-pub fn extract_text(bytes: &[u8]) -> Result<String, InvoiceError> {
+/// Extrai o texto do PDF, com senha se o banco protegeu o arquivo.
+/// Bibliotecas de PDF podem entrar em pânico com arquivos fora do padrão;
+/// isso vira um erro comum.
+pub fn extract_text(bytes: &[u8], password: Option<&str>) -> Result<String, InvoiceError> {
     let owned = bytes.to_vec();
-    std::panic::catch_unwind(move || pdf_extract::extract_text_from_mem(&owned))
-        .map_err(|_| InvoiceError::Pdf("formato de PDF não suportado".into()))?
-        .map_err(|e| InvoiceError::Pdf(e.to_string()))
+    let password = password.map(str::to_string).filter(|p| !p.is_empty());
+    let has_password = password.is_some();
+    let result = std::panic::catch_unwind(move || match &password {
+        Some(p) => pdf_extract::extract_text_from_mem_encrypted(&owned, p),
+        None => pdf_extract::extract_text_from_mem(&owned),
+    })
+    .map_err(|_| InvoiceError::Pdf("formato de PDF não suportado".into()))?;
+    let text = result.map_err(|e| {
+        let msg = e.to_string().to_lowercase();
+        if msg.contains("encrypt") || msg.contains("password") || msg.contains("decrypt") {
+            if has_password {
+                InvoiceError::Password("senha incorreta".into())
+            } else {
+                InvoiceError::Password("este PDF tem senha; informe a senha no campo Senha do PDF".into())
+            }
+        } else {
+            InvoiceError::Pdf(e.to_string())
+        }
+    })?;
+    if text.chars().filter(|c| c.is_alphanumeric()).count() < 30 {
+        return Err(InvoiceError::NoText);
+    }
+    Ok(text)
 }
 
 #[derive(Debug, Serialize)]
@@ -289,7 +428,7 @@ pub fn import_parsed(
     let items_total: i64 = inv
         .items
         .iter()
-        .filter(|i| !normalize(&i.description).contains("PAGAMENTO"))
+        .filter(|i| !PAYMENT.is_match(&normalize(&i.description)))
         .map(|i| -i.amount_cents)
         .sum();
     let total = inv.total_cents.unwrap_or(items_total);
@@ -396,8 +535,9 @@ pub fn import_pdf(
     filename: Option<&str>,
     bytes: &[u8],
     due_override: Option<NaiveDate>,
+    password: Option<&str>,
 ) -> Result<InvoiceSummary, InvoiceError> {
-    let text = extract_text(bytes)?;
+    let text = extract_text(bytes, password)?;
     let parsed = parse_text(&text, due_override)?;
     import_parsed(conn, target, filename, bytes, &parsed)
 }
@@ -444,6 +584,73 @@ mod tests {
         assert_eq!(p.items[3].amount_cents, -112050);
         assert_eq!(p.items[4].amount_cents, 10390);
         assert_eq!(p.items[5].amount_cents, 100000);
+    }
+
+    /// Estrutura do texto do app Bradesco Cartões (dados fictícios).
+    const BRADESCO: &str = "Aplicativo Bradesco Cartões\n\nData: 17/12/2026 - 17:42\n\n\
+        Situação do Extrato: EM ABERTO\n\nFULANO - VISA SIGNATURE\n\n\
+        Data Histórico Moeda de \norigem US$ Cotação \nUS$ R$\n\n\
+        01/12 SALDO ANTERIOR BRL 0,00 0,00 R$ 0,00 1.000,00\n\n\
+        01/12 PAGTO. POR DEB EM C/C BRL \n-1.000,00 0,00 R$ 0,00 -1.000,00\n\n\
+        . Total para FULANO \nDE TAL . . . R$ 0,00\n\n\
+        27/10 SEGURO AUTO 2/10 BRL 90,00 0,00 R$ 0,00 90,00\n\n\
+        30/05 LOJA ONLINE S 7\n/10 BRL 150,00 0,00 R$ 0,00 150,00\n\n\
+        20/03 LOJA DE ELETRONICOS \nPED 9/10 BRL 800,00 0,00 R$ 0,00 800,00\n\n\
+        05/12 NETFLIX.COM USD 9,99 9,99 R$ 5,50 54,95\n\n\
+        . Total da Fatura em Real . . . R$ 1.094,95\n";
+
+    #[test]
+    fn parses_bradesco_app_statement() {
+        let p = parse_text(BRADESCO, None).unwrap();
+        assert_eq!(p.layout, "bradesco");
+        assert_eq!(p.due_date, NaiveDate::from_ymd_opt(2026, 12, 17));
+        assert_eq!(p.total_cents, Some(109495));
+        let got: Vec<_> = p
+            .items
+            .iter()
+            .map(|i| (i.date.to_string(), i.amount_cents, i.description.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("2026-12-01".into(), 100000, "PAGTO. POR DEB EM C/C"),
+                ("2026-11-27".into(), -9000, "SEGURO AUTO 2/10"),
+                ("2026-11-30".into(), -15000, "LOJA ONLINE S 7/10"),
+                ("2026-11-20".into(), -80000, "LOJA DE ELETRONICOS PED 9/10"),
+                ("2026-12-05".into(), -5495, "NETFLIX.COM"),
+            ]
+        );
+        let purchases: i64 = p
+            .items
+            .iter()
+            .filter(|i| i.amount_cents < 0)
+            .map(|i| -i.amount_cents)
+            .sum();
+        assert_eq!(Some(purchases), p.total_cents);
+    }
+
+    #[test]
+    fn bradesco_import_total_matches() {
+        let mut conn = db::open_in_memory().unwrap();
+        let parsed = parse_text(BRADESCO, None).unwrap();
+        let target = CardTarget {
+            account_id: None,
+            card_name: Some("Bradesco Visa"),
+        };
+        let s = import_parsed(&mut conn, &target, None, b"x", &parsed).unwrap();
+        assert_eq!(s.difference_cents, 0, "pagamento da fatura anterior fica fora da soma");
+        assert_eq!(s.auto_classified, 1, "PAGTO. POR DEB EM C/C cai na regra padrão");
+    }
+
+    #[test]
+    fn installment_dates_land_in_billing_month() {
+        let r = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        // compra em 20/03/2026, parcela 9/10 -> 20/11/2026
+        assert_eq!(item_date(20, 3, r, Some(9)), NaiveDate::from_ymd_opt(2026, 11, 20));
+        // compra à vista em 15/12 numa fatura de janeiro -> ano anterior
+        assert_eq!(item_date(15, 12, r, None), NaiveDate::from_ymd_opt(2026, 12, 15));
+        // parcela 15/18 de compra feita há mais de um ano
+        assert_eq!(item_date(10, 11, r, Some(15)), NaiveDate::from_ymd_opt(2027, 1, 10));
     }
 
     #[test]

@@ -9,6 +9,7 @@ export function Import({ ctx }: { ctx: Lookups }) {
   const [cardId, setCardId] = useState<string>("");
   const [cardName, setCardName] = useState("");
   const [due, setDue] = useState("");
+  const [password, setPassword] = useState("");
   const [pdfResult, setPdfResult] = useState<Awaited<ReturnType<typeof api.importCardPdf>> | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -46,6 +47,7 @@ export function Import({ ctx }: { ctx: Lookups }) {
         account_id: cardId && cardId !== "new" ? Number(cardId) : undefined,
         card_name: cardId === "new" || !cardId ? cardName : undefined,
         due_date: due || undefined,
+        password: password || undefined,
       });
       setPdfResult(r);
       setPdf(null);
@@ -87,7 +89,8 @@ export function Import({ ctx }: { ctx: Lookups }) {
         <div className="card">
           <h2>Fatura do cartão em PDF</h2>
           <p className="muted">
-            Traz os lançamentos detalhados da fatura. Itens que já vieram pelo OFX do cartão não são duplicados, e o
+            Use o PDF original baixado do app ou do site do banco (um PDF gerado por “Imprimir como PDF” não tem texto
+            para ler). Traz os lançamentos detalhados da fatura. Itens que já vieram pelo OFX do cartão não são duplicados, e o
             pagamento da fatura na conta corrente é marcado como “Pagamento de fatura”.
           </p>
           <input type="file" accept="application/pdf,.pdf" onChange={(e) => setPdf(e.target.files?.[0] ?? null)} />
@@ -110,6 +113,10 @@ export function Import({ ctx }: { ctx: Lookups }) {
                 <input value={cardName} onChange={(e) => setCardName(e.target.value)} placeholder="ex.: Itaú Personnalité Visa" />
               </label>
             )}
+            <label>
+              Senha do PDF (se o banco protegeu)
+              <input type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="ex.: 5 primeiros dígitos do CPF" />
+            </label>
             <label>
               Vencimento (se não for lido do PDF)
               <input type="date" value={due} onChange={(e) => setDue(e.target.value)} />

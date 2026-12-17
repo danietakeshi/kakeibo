@@ -63,7 +63,16 @@ Em **Importar**, escolha o PDF da fatura e o cartão (ou crie um novo).
 - O pagamento da fatura na conta corrente (mesmo valor, perto do vencimento) é marcado como **Pagamento de fatura**, para não contar a despesa duas vezes.
 - Se a soma lida não bater com o total impresso, a tela avisa a diferença.
 
-O leitor é genérico e ainda não foi calibrado com faturas reais de cada banco. PDFs escaneados (imagem) não funcionam.
+Situação por banco:
+
+| Banco | Situação |
+|-------|----------|
+| Bradesco (PDF do app Bradesco Cartões) | Leitor dedicado, testado com fatura real |
+| Itaú, BTG | Leitor genérico; aguardando o PDF original do banco para calibrar |
+
+- Use o **PDF original** baixado do app ou do site do banco. PDFs gerados por "Imprimir como PDF" ou escaneados não têm texto e não podem ser lidos.
+- Se o banco protege o PDF com senha, informe a senha no campo **Senha do PDF**. Ela é usada só para abrir o arquivo e não é guardada.
+- Para ver o que o leitor entende de um PDF: `cd backend && cargo run --example pdftext -- fatura.pdf [senha]`.
 
 ## Classificação
 

@@ -161,12 +161,13 @@ export const api = {
       fd,
     );
   },
-  importCardPdf: (file: File, opts: { account_id?: number; card_name?: string; due_date?: string }) => {
+  importCardPdf: (file: File, opts: { account_id?: number; card_name?: string; due_date?: string; password?: string }) => {
     const fd = new FormData();
     fd.append("file", file);
     if (opts.account_id) fd.append("account_id", String(opts.account_id));
     if (opts.card_name) fd.append("card_name", opts.card_name);
     if (opts.due_date) fd.append("due_date", opts.due_date);
+    if (opts.password) fd.append("password", opts.password);
     return request<{
       account_name: string;
       due_date: string;
