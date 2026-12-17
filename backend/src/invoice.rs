@@ -76,12 +76,39 @@ static DUE: LazyLock<Regex> =
 /// Data de emissão/consulta, usada quando não há vencimento (fatura em aberto).
 static ISSUED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:data|emiss[aã]o)\W{0,5}(\d{2})/(\d{2})/(\d{4})").unwrap());
-static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
+/// Total da fatura, do rótulo mais específico para o mais genérico
+/// ("Total a pagar" no Itaú é a simulação do financiamento, por isso vem por último).
+static TOTALS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"total\s+desta\s+fatura",
+        r"total\s+da\s+fatura\s+em\s+real",
+        r"total\s+dos\s+lan[cç]amentos\s+atuais",
+        r"valor\s+total\s+da\s+fatura",
+        r"total\s+da\s+fatura(?:\s*[:R$])",
+        r"total\s+a\s+pagar",
+    ]
+    .iter()
+    .map(|label| Regex::new(&format!(r"(?i){label}[^\d\n]{{0,40}}?({AMOUNT})")).unwrap())
+    .collect()
+});
+/// "Vencimento: 24/11" sem ano (BTG); o ano vem de "fatura de Novembro de 2026".
+static DUE_NO_YEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)vencimento:?\s*(\d{2})/(\d{2})(?:[^/\d]|$)").unwrap());
+static STATEMENT_YEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)fatura\s+de\s+[a-zç]+\s+de\s+(\d{4})").unwrap());
+/// Seções que listam parcelas de faturas futuras (não são desta fatura).
+static FUTURE_SECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)pr[oó]xima?s?\s+faturas").unwrap());
+static ITEMS_SECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*lan[cç]amentos").unwrap());
+/// BTG: "R$ 80,85Casinha Mineira21 Out" (valor, descrição, dia e mês abreviado).
+static BTG_ITEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)(?:total\s+(?:desta|da)\s+fatura|valor\s+total(?:\s+da\s+fatura)?|total\s+a\s+pagar)[^\d\n]{{0,40}}?({AMOUNT})"
+        r"^\s*(-\s*)?(R\$|US\$|€|EUR|USD)\s?(-\s?)?({AMOUNT})(.*?)(\d{{2}}) (Jan|Fev|Mar|Abr|Mai|Jun|Jul|Ago|Set|Out|Nov|Dez)\b"
     ))
     .unwrap()
 });
+static BRL_ONLY_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^\s*(-\s*)?R\$\s?(-\s?)?({AMOUNT})\s*$")).unwrap());
+
 /// Linhas de resumo que parecem lançamento mas não são.
 static SKIP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(total|subtotal|saldo|limite|pagamento\s+m[ií]nimo|vencimento|fechamento|encargos\s+m[aá]x)")
@@ -90,7 +117,7 @@ static SKIP: LazyLock<Regex> = LazyLock::new(|| {
 /// Pagamento da fatura anterior (fica fora da soma desta fatura).
 static PAYMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bPAG(AMENTO|TO)\b").unwrap());
 static CREDIT_WORDS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(PAGAMENTO|PAGTO|ESTORNO|CR[EÉ]DITO|DEVOLU|REEMBOLSO|CASHBACK)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)\b(PAGAMENTO|PAGTO|ESTORNO|DEVOLU|REEMBOLSO|CASHBACK)").unwrap());
 
 fn date_from(c: &regex::Captures, d: usize, m: usize, y: usize) -> Option<NaiveDate> {
     let year: i32 = c[y].parse().ok()?;
@@ -166,7 +193,18 @@ fn push_item(
 /// Layout genérico: "DD/MM DESCRIÇÃO [nn/mm] VALOR", inclusive duas colunas.
 fn parse_generic(text: &str, reference: NaiveDate) -> Vec<InvoiceItem> {
     let mut items = Vec::new();
+    let mut in_future = false;
     for line in text.lines() {
+        if FUTURE_SECTION.is_match(line) {
+            in_future = true;
+            continue;
+        }
+        if in_future && ITEMS_SECTION.is_match(line) && !FUTURE_SECTION.is_match(line) {
+            in_future = false;
+        }
+        if in_future {
+            continue;
+        }
         for c in ITEM.captures_iter(line.trim()) {
             let (Ok(day), Ok(month)) = (c[1].parse::<u32>(), c[2].parse::<u32>()) else {
                 continue;
@@ -218,15 +256,66 @@ fn parse_bradesco(text: &str, reference: NaiveDate) -> Vec<InvoiceItem> {
     items
 }
 
+fn due_without_year(text: &str) -> Option<NaiveDate> {
+    let c = DUE_NO_YEAR.captures(text)?;
+    let year: i32 = STATEMENT_YEAR.captures(text)?[1].parse().ok()?;
+    NaiveDate::from_ymd_opt(year, c[2].parse().ok()?, c[1].parse().ok()?)
+}
+
+fn is_btg(text: &str) -> bool {
+    text.contains("BTG Pactual") && text.lines().any(|l| BTG_ITEM.is_match(l))
+}
+
+fn month_number(abbr: &str) -> Option<u32> {
+    const M: [&str; 12] = [
+        "Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez",
+    ];
+    M.iter().position(|m| *m == abbr).map(|i| i as u32 + 1)
+}
+
+/// BTG: valor antes da descrição e data por extenso abreviada no fim.
+/// Compras em moeda estrangeira trazem o valor em reais numa linha abaixo.
+fn parse_btg(text: &str, reference: NaiveDate) -> Vec<InvoiceItem> {
+    let mut items = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(c) = BTG_ITEM.captures(line) else { continue };
+        let (Ok(day), Some(month)) = (c[6].parse::<u32>(), month_number(&c[7])) else {
+            continue;
+        };
+        let negative = c.get(1).is_some() || c.get(3).is_some();
+        let mut value = parse_amount_cents(&c[4]).ok();
+        if &c[2] != "R$" {
+            // Procura "R$ 113,19" sozinho nas próximas linhas (após a cotação).
+            value = lines[i + 1..]
+                .iter()
+                .take(4)
+                .find_map(|l| BRL_ONLY_LINE.captures(l))
+                .and_then(|m| parse_amount_cents(&m[3]).ok());
+        }
+        let Some(value) = value else { continue };
+        let desc = c[5].trim();
+        let desc = if desc.is_empty() { "(sem descrição)" } else { desc };
+        push_item(&mut items, day, month, desc, value, negative, reference);
+    }
+    items
+}
+
 /// Lê o texto já extraído do PDF.
 pub fn parse_text(text: &str, due_override: Option<NaiveDate>) -> Result<ParsedInvoice, InvoiceError> {
     let reference = due_override
         .or_else(|| DUE.captures(text).and_then(|c| date_from(&c, 1, 2, 3)))
+        .or_else(|| due_without_year(text))
         .or_else(|| ISSUED.captures(text).and_then(|c| date_from(&c, 1, 2, 3)))
         .ok_or(InvoiceError::NoDueDate)?;
-    let total = TOTAL.captures(text).and_then(|c| parse_amount_cents(&c[1]).ok());
+    let total = TOTALS
+        .iter()
+        .find_map(|re| re.captures(text))
+        .and_then(|c| parse_amount_cents(&c[1]).ok());
     let (layout, items) = if is_bradesco(text) {
         ("bradesco", parse_bradesco(text, reference))
+    } else if is_btg(text) {
+        ("btg", parse_btg(text, reference))
     } else {
         ("generico", parse_generic(text, reference))
     };
@@ -584,6 +673,74 @@ mod tests {
         assert_eq!(p.items[3].amount_cents, -112050);
         assert_eq!(p.items[4].amount_cents, 10390);
         assert_eq!(p.items[5].amount_cents, 100000);
+    }
+
+    /// Estrutura do texto da fatura BTG (dados fictícios).
+    const BTG: &str = "Olá! Esta é a fatura do seu cartão BTG Pactual de\nNovembro no valor a pagar de R$ 660,00\n\
+         Fulano | fatura de Novembro de 2026 | cartão final 0000\n\n\
+        Período de compras: 20/10 até 20/11\nVencimento: 24/11\nPagamento mínimo: R$ 100,00\n\
+        Total a pagar R$ 660,00\n\n\
+         - R$ 1.000,00Pagamento de fatura26 Out\n -R$ 1.000,00\n\n\
+        Lançamentos do cartão físico | Fulano | Final 1111 Total do cartão: R$ 400,00\n\n\
+        Total de compras e despesas\n R$ 300,00Loja Exemplo (5/10)02 Jul\n R$ 100,00Mercado Bom21 Out\n\nR$ 400,00\n\n\
+        Lançamentos do cartão virtual | Fulano | Final 2222 Total do cartão: R$ 240,00\n\n\
+        Total de compras e despesas\n R$ 12,139921 Out\n US$ 20,00Servico Online29 Out Cotação da moeda -\n\
+        Conversão para Real - R$ 5,00\nR$ 100,00\n\n R$ 127,87Streaming05 Nov\n\nR$ 240,00\n\n\
+        Outros Lançamentos Total de outros lançamentos: R$ 20,00\n\n\
+        Total de compras e despesas\n R$ 20,00Mensalidade cartão de crédito19 Nov\n R$ 20,00\n";
+
+    #[test]
+    fn parses_btg_statement() {
+        let p = parse_text(BTG, None).unwrap();
+        assert_eq!(p.layout, "btg");
+        assert_eq!(p.due_date, NaiveDate::from_ymd_opt(2026, 11, 24));
+        assert_eq!(p.total_cents, Some(66000));
+        let got: Vec<_> = p
+            .items
+            .iter()
+            .map(|i| (i.date.to_string(), i.amount_cents, i.description.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("2026-10-26".into(), 100000, "Pagamento de fatura"),
+                ("2026-11-02".into(), -30000, "Loja Exemplo (5/10)"),
+                ("2026-10-21".into(), -10000, "Mercado Bom"),
+                ("2026-10-21".into(), -1213, "99"),
+                ("2026-10-29".into(), -10000, "Servico Online"),
+                ("2026-11-05".into(), -12787, "Streaming"),
+                ("2026-11-19".into(), -2000, "Mensalidade cartão de crédito"),
+            ]
+        );
+        let purchases: i64 = p
+            .items
+            .iter()
+            .filter(|i| i.amount_cents < 0)
+            .map(|i| -i.amount_cents)
+            .sum();
+        assert_eq!(Some(purchases), p.total_cents);
+    }
+
+    /// Itaú: total certo (não o da fatura anterior) e sem as parcelas de faturas futuras.
+    const ITAU: &str = "Total da fatura anterior 1.000,00\nPagamento efetuado em 03/11/2026 -1.000,00\n\
+        Total desta fatura 350,00\nCom vencimento em: 01/12/2026\nTotal a pagar R$ 999,99 -\n\
+        Pagamentos efetuados\n03/11 PAGAMENTO DEB AUTOMATIC -1.000,00\nTotal dos pagamentos -1.000,00\n\
+        Lançamentos: compras e saques\nDATA ESTABELECIMENTO VALOR EM R$\n\
+        16/09 LOJA PARCELADA 03/10 200,00\noutros  CIDADE\n04/11 RESTAURANTE 150,00\nrestaurante  CIDADE\n\
+        Total dos lançamentos atuais 350,00\n\
+        Compras parceladas - próximas faturas\nDATA ESTABELECIMENTO VALOR EM R$\n16/09 LOJA PARCELADA 04/10 200,00\n\
+        Próxima fatura 200,00\n";
+
+    #[test]
+    fn itau_skips_future_installments_and_reads_current_total() {
+        let p = parse_text(ITAU, None).unwrap();
+        assert_eq!(p.total_cents, Some(35000));
+        let descs: Vec<_> = p.items.iter().map(|i| i.description.as_str()).collect();
+        assert_eq!(
+            descs,
+            ["PAGAMENTO DEB AUTOMATIC", "LOJA PARCELADA 03/10", "RESTAURANTE"]
+        );
+        assert_eq!(p.items[1].date, NaiveDate::from_ymd_opt(2026, 11, 16).unwrap());
     }
 
     /// Estrutura do texto do app Bradesco Cartões (dados fictícios).

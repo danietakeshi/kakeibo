@@ -67,8 +67,9 @@ Situação por banco:
 
 | Banco | Situação |
 |-------|----------|
+| Itaú (PDF original, com senha) | Testado com fatura real; ignora as parcelas de faturas futuras |
+| BTG Pactual (PDF original, com senha) | Leitor dedicado, testado com fatura real, inclui compras em dólar |
 | Bradesco (PDF do app Bradesco Cartões) | Leitor dedicado, testado com fatura real |
-| Itaú, BTG | Leitor genérico; aguardando o PDF original do banco para calibrar |
 
 - Use o **PDF original** baixado do app ou do site do banco. PDFs gerados por "Imprimir como PDF" ou escaneados não têm texto e não podem ser lidos.
 - Se o banco protege o PDF com senha, informe a senha no campo **Senha do PDF**. Ela é usada só para abrir o arquivo e não é guardada.

@@ -16,7 +16,8 @@ pub struct Detected {
 static WITH_KEYWORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:PARC(?:ELA)?|PRESTACAO|PREST)\.?\s*(\d{1,3})\s*(?:/|DE)\s*(\d{1,3})\b").unwrap()
 });
-static TRAILING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s(\d{1,2})/(\d{1,2})\s*$").unwrap());
+/// "LOJA 03/10" ou "LOJA (5/10)" no fim da descrição.
+static TRAILING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s\(?(\d{1,2})/(\d{1,2})\)?\s*$").unwrap());
 
 /// Procura um padrão de parcela. O padrão "nn/mm" sem palavra-chave só é
 /// aceito no fim da descrição e em cartão de crédito, para não confundir
@@ -80,6 +81,11 @@ mod tests {
     #[test]
     fn trailing_only_on_credit_card() {
         assert_eq!(detect("NETSHOES 02/06", true).unwrap().total, 6);
+        let d = detect("Jim Plugcitarios (5/10)", true).unwrap();
+        assert_eq!(
+            (d.number, d.total, d.base_description.as_str()),
+            (5, 10, "JIM PLUGCITARIOS")
+        );
         assert!(detect("PAG BOLETO 15/12", false).is_none());
         // "15/12" não é parcela válida (15 > 12)
         assert!(detect("PAG BOLETO 15/12", true).is_none());

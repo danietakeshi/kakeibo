@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 — 2026-12-17
+
+- Leitor da fatura BTG Pactual (valor antes da descrição, data "21 Out", compras em dólar convertidas, parcelas "(5/10)").
+- Itaú: lê o "Total desta fatura" (e não o da fatura anterior) e ignora a seção "Compras parceladas - próximas faturas".
+- "Mensalidade cartão de crédito" passa a contar como despesa, não como crédito.
+- Validado com faturas reais de Itaú, BTG e Bradesco: a soma dos lançamentos bate com o total de cada fatura.
+
 ## 0.1.1 — 2026-12-17
 
 Ajustes com faturas reais.
