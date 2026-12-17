@@ -2,7 +2,9 @@
 
 use crate::import;
 use crate::installments;
+use crate::invoice;
 use crate::rules::{self, Compiled, Rule, RuleError};
+use crate::summary;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -27,6 +29,8 @@ pub enum ApiError {
     Import(#[from] import::ImportError),
     #[error(transparent)]
     Rule(#[from] RuleError),
+    #[error(transparent)]
+    Invoice(#[from] invoice::InvoiceError),
 }
 
 impl IntoResponse for ApiError {
@@ -35,6 +39,8 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(_) | ApiError::Rule(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::Import(import::ImportError::Ofx(_)) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::Invoice(invoice::InvoiceError::Db(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::Invoice(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Db(rusqlite::Error::SqliteFailure(e, _))
                 if e.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -73,6 +79,10 @@ pub fn router(db: Db) -> Router {
         .route("/api/installments", get(list_installments).post(create_installment))
         .route("/api/imports", get(list_imports))
         .route("/api/imports/ofx", post(import_ofx))
+        .route("/api/imports/card-pdf", post(import_card_pdf))
+        .route("/api/card-statements", get(list_card_statements))
+        .route("/api/summary", get(get_summary))
+        .route("/api/summary/months", get(get_months))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(db)
 }
@@ -797,17 +807,65 @@ async fn list_rules(State(db): State<Db>) -> ApiResult<Vec<RuleView>> {
          LEFT JOIN cost_centers cc ON cc.id = r.cost_center_id
          ORDER BY r.priority, r.id"
     ))?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([], |r| {
             Ok(RuleView {
                 rule: rules::row_to_rule(r)?,
                 category_name: r.get(12)?,
                 cost_center_name: r.get(13)?,
-                applied_count: r.get(14)?,
+                applied_count: 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    // Conta as transações automáticas em que a regra contribuiu com algum
+    // campo (não só como regra principal), para regras que "completam".
+    let mut tstmt = conn.prepare(
+        "SELECT account_id, amount_cents, description, category_id, cost_center_id
+         FROM transactions WHERE classified_by = 'rule'",
+    )?;
+    let txs = tstmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let enabled = rules::load_enabled(&conn)?;
+    for view in rows.iter_mut() {
+        let c = &view.rule;
+        if !c.enabled {
+            continue;
+        }
+        view.applied_count = txs
+            .iter()
+            .filter(|(acc, amt, desc, cat, cc)| {
+                let id = Some(c.id);
+                (c.category_id.is_some() && *cat == c.category_id && first_with(&enabled, *acc, *amt, desc, true) == id)
+                    || (c.cost_center_id.is_some()
+                        && *cc == c.cost_center_id
+                        && first_with(&enabled, *acc, *amt, desc, false) == id)
+            })
+            .count() as i64;
+    }
     Ok(Json(rows))
+}
+
+/// Primeira regra que casa e define categoria (`category = true`) ou centro de custo.
+fn first_with(rules: &[Compiled], acc: i64, amt: i64, desc: &str, category: bool) -> Option<i64> {
+    rules
+        .iter()
+        .find(|c| {
+            (if category {
+                c.rule.category_id.is_some()
+            } else {
+                c.rule.cost_center_id.is_some()
+            }) && c.matches(acc, amt, desc)
+        })
+        .map(|c| c.rule.id)
 }
 
 fn check_targets(conn: &Connection, r: &Rule) -> Result<(), ApiError> {
@@ -978,4 +1036,130 @@ async fn apply_rules(State(db): State<Db>, Json(input): Json<ApplyInput>) -> Api
     let summary = rules::apply(&tx, scope)?;
     tx.commit()?;
     Ok(Json(summary))
+}
+
+// ---------- Fatura em PDF ----------
+
+/// Multipart: `file` (PDF), `account_id` (cartão existente) ou `card_name`
+/// (cria um cartão novo) e, opcionalmente, `due_date` (AAAA-MM-DD).
+async fn import_card_pdf(State(db): State<Db>, mut mp: Multipart) -> ApiResult<invoice::InvoiceSummary> {
+    let (mut file, mut filename, mut account_id, mut card_name, mut due) = (None, None, None, None, None);
+    while let Some(field) = mp.next_field().await.map_err(|e| ApiError::BadRequest(e.to_string()))? {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "file" {
+            filename = field.file_name().map(str::to_string);
+            file = Some(field.bytes().await.map_err(|e| ApiError::BadRequest(e.to_string()))?);
+            continue;
+        }
+        let text = field.text().await.map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        match name.as_str() {
+            "account_id" => {
+                account_id = Some(
+                    text.parse::<i64>()
+                        .map_err(|_| ApiError::BadRequest("account_id inválido".into()))?,
+                )
+            }
+            "card_name" => card_name = Some(text),
+            "due_date" => {
+                due = Some(
+                    chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d")
+                        .map_err(|_| ApiError::BadRequest("due_date deve ser AAAA-MM-DD".into()))?,
+                )
+            }
+            _ => {}
+        }
+    }
+    let file = file.ok_or_else(|| ApiError::BadRequest("envie o PDF no campo 'file'".into()))?;
+    let target = invoice::CardTarget {
+        account_id,
+        card_name: card_name.as_deref(),
+    };
+    // Extrair texto do PDF pode demorar; fora do lock.
+    let text = tokio::task::spawn_blocking({
+        let bytes = file.clone();
+        move || invoice::extract_text(&bytes)
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+    let parsed = invoice::parse_text(&text, due)?;
+    let mut conn = db.lock().unwrap();
+    Ok(Json(invoice::import_parsed(
+        &mut conn,
+        &target,
+        filename.as_deref(),
+        &file,
+        &parsed,
+    )?))
+}
+
+async fn list_card_statements(State(db): State<Db>) -> ApiResult<Vec<serde_json::Value>> {
+    let conn = db.lock().unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.account_id, a.name, s.due_date, s.total_cents, s.items_total_cents, s.payment_transaction_id
+         FROM card_statements s JOIN accounts a ON a.id = s.account_id ORDER BY s.due_date DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "account_id": r.get::<_, i64>(1)?,
+                "account_name": r.get::<_, String>(2)?,
+                "due_date": r.get::<_, String>(3)?,
+                "total_cents": r.get::<_, i64>(4)?,
+                "items_total_cents": r.get::<_, i64>(5)?,
+                "payment_transaction_id": r.get::<_, Option<i64>>(6)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(rows))
+}
+
+// ---------- Resumos ----------
+
+#[derive(Deserialize)]
+struct SummaryQuery {
+    /// AAAA-MM; alternativa a from/to
+    month: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+fn valid_month(m: &str) -> bool {
+    summary::shift_month(m, 0).as_deref() == Some(m)
+}
+
+async fn get_summary(State(db): State<Db>, Query(q): Query<SummaryQuery>) -> ApiResult<summary::MonthSummary> {
+    let (from, to) = match (q.month, q.from, q.to) {
+        (Some(m), _, _) if valid_month(&m) => (format!("{m}-01"), format!("{m}-31")),
+        (Some(_), _, _) => return Err(ApiError::BadRequest("month deve ser AAAA-MM".into())),
+        (None, Some(f), Some(t)) => (f, t),
+        _ => return Err(ApiError::BadRequest("informe month ou from e to".into())),
+    };
+    let conn = db.lock().unwrap();
+    Ok(Json(summary::period(&conn, &from, &to)?))
+}
+
+#[derive(Deserialize)]
+struct MonthsQuery {
+    until: Option<String>,
+    count: Option<u32>,
+}
+
+async fn get_months(State(db): State<Db>, Query(q): Query<MonthsQuery>) -> ApiResult<Vec<summary::MonthPoint>> {
+    let until = q
+        .until
+        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m").to_string());
+    if !valid_month(&until) {
+        return Err(ApiError::BadRequest("until deve ser AAAA-MM".into()));
+    }
+    let conn = db.lock().unwrap();
+    Ok(Json(summary::months(
+        &conn,
+        &until,
+        q.count.unwrap_or(12).clamp(1, 60),
+    )?))
 }

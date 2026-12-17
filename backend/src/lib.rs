@@ -4,8 +4,10 @@ pub mod api;
 pub mod db;
 pub mod import;
 pub mod installments;
+pub mod invoice;
 pub mod ofx;
 pub mod rules;
+pub mod summary;
 
 use axum::Router;
 use std::path::PathBuf;

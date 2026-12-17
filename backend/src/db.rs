@@ -138,6 +138,31 @@ SELECT v.name, p.id, 'expense' FROM (
 WHERE (SELECT COUNT(*) FROM categories WHERE parent_id IS NOT NULL) = 0
   AND (SELECT COUNT(*) FROM categories) = 16;
 "#,
+    // 3: faturas de cartão em PDF e regra padrão de pagamento de fatura
+    r#"
+CREATE TABLE card_statements (
+    id                      INTEGER PRIMARY KEY,
+    account_id              INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    import_id               INTEGER REFERENCES imports(id),
+    due_date                TEXT NOT NULL,      -- AAAA-MM-DD
+    total_cents             INTEGER NOT NULL,   -- valor a pagar (positivo)
+    items_total_cents       INTEGER NOT NULL,   -- soma dos lançamentos lidos
+    payment_transaction_id  INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    created_at              TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (account_id, due_date)
+);
+
+INSERT INTO classification_rules (name, priority, match_type, pattern, direction, category_id)
+SELECT 'Pagamento de fatura (padrão)', 10, 'regex',
+       '(PAG(AMEN)?(TO)?|PGTO)\W*(DE\W*)?(FATURA|CART(AO|ÃO))|FATURA\W*PAGA', 'any', id
+FROM categories WHERE name = 'Pagamento de fatura' AND parent_id IS NULL;
+
+-- No cartão, o pagamento aparece como crédito ("PAGAMENTO EFETUADO/RECEBIDO").
+INSERT INTO classification_rules (name, priority, match_type, pattern, direction, category_id)
+SELECT 'Pagamento recebido no cartão (padrão)', 11, 'regex',
+       '^PAGAMENTO\W*(RECEBIDO|EFETUADO)|^PAGTO\W*(RECEBIDO|EFETUADO)', 'credit', id
+FROM categories WHERE name = 'Pagamento de fatura' AND parent_id IS NULL;
+"#,
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

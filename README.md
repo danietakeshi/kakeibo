@@ -4,34 +4,44 @@ App local de finanças pessoais. O nome vem do *kakeibo* (家計簿), o caderno 
 
 Backend em Rust (Axum + SQLite) que roda na sua máquina; frontend em TypeScript (em breve). Seus dados ficam num único arquivo SQLite local.
 
-## Roadmap
+## O que tem na versão 0.1.0
 
-1. **Base do backend e importação de OFX** ✅: contas, transações, categorias, centros de custo e parcelamentos; import de OFX com detecção de duplicatas.
-2. **Classificação** ✅: regras automáticas por descrição e classificação manual em lote.
-3. **Frontend**: lista de transações, fila de não classificados e painel mensal por categoria e centro de custo.
-4. **Fatura do cartão em PDF**: detalhamento e conciliação com o pagamento do OFX (Itaú, depois BTG e Bradesco).
-5. **Investimentos** (fase 2).
+- **Painel** do mês: receitas, despesas, saldo, o que falta classificar, despesas por categoria, subcategoria ou centro de custo, e os últimos 12 meses.
+- **Transações** com filtros, classificação por categoria e centro de custo direto na tabela e em lote.
+- **Regras** automáticas de classificação, com teste antes de salvar.
+- **Parcelamentos**: compras parceladas, empréstimos e financiamentos com saldo devedor e mês final.
+- **Importação** de extratos OFX (Itaú, Bradesco, BTG…) e da **fatura do cartão em PDF**.
+
+Próximos passos: investimentos (fase 2), login para acesso pela rede, layouts específicos de fatura conforme os PDFs reais.
 
 ## Como rodar
 
-Requer [Rust](https://rustup.rs) instalado.
+Requer [Rust](https://rustup.rs) e [Node.js](https://nodejs.org) 20+.
 
 ```sh
-cd backend
+# 1. Compilar a interface (só na primeira vez e quando ela mudar)
+cd frontend
+npm install
+npm run build
+
+# 2. Subir o servidor
+cd ../backend
 cargo run --release
 ```
 
-O servidor sobe em `http://127.0.0.1:7878`. Variáveis de ambiente:
+Abra `http://127.0.0.1:7878`. Variáveis de ambiente:
 
 | Variável         | Padrão              | Uso                                                        |
 |------------------|---------------------|------------------------------------------------------------|
 | `KAKEIBO_BIND`   | `127.0.0.1:7878`    | Use `0.0.0.0:7878` para acessar de outros aparelhos da rede |
 | `KAKEIBO_DB`     | `data/kakeibo.db`   | Caminho do banco SQLite (faça backup deste arquivo)        |
-| `KAKEIBO_STATIC` | `../frontend/dist`  | Pasta do frontend compilado                                |
+| `KAKEIBO_STATIC` | `../frontend/dist`  | Pasta da interface compilada                               |
 
-No Windows (PowerShell): `$env:KAKEIBO_BIND="0.0.0.0:7878"; cargo run --release`.
+No Windows (PowerShell): `$env:KAKEIBO_BIND="0.0.0.0:7878"; cargo run --release`. O Windows vai pedir para liberar a porta no firewall.
 
 > Atenção: ainda não há login. Só exponha na rede de casa, nunca na internet.
+
+Para desenvolver a interface com recarga automática: deixe o backend rodando e use `npm run dev` em `frontend/` (abre em `http://localhost:5173`).
 
 ## Importar um extrato OFX
 
@@ -43,6 +53,17 @@ curl -F file=@extrato-itau.ofx http://127.0.0.1:7878/api/imports/ofx
 - Reimportar o mesmo arquivo, ou um período sobreposto, não duplica lançamentos. Duas compras idênticas no mesmo dia continuam sendo duas.
 - Arquivos em Windows-1252 (padrão dos bancos) e UTF-8 são aceitos; OFX 1.x (SGML) e 2.x (XML).
 - Parcelas são detectadas na descrição (`PARC 03/10`, `PARCELA 12 DE 48` e, em cartão, `LOJA 03/10` no fim) e agrupadas num plano de parcelamento.
+
+## Fatura do cartão em PDF
+
+Em **Importar**, escolha o PDF da fatura e o cartão (ou crie um novo).
+
+- O leitor reconhece linhas no formato `DD/MM DESCRIÇÃO VALOR`, inclusive faturas com duas colunas, e lê o vencimento e o total.
+- Itens que já vieram pelo OFX do cartão (mesmo valor, data até 3 dias de diferença) não são duplicados.
+- O pagamento da fatura na conta corrente (mesmo valor, perto do vencimento) é marcado como **Pagamento de fatura**, para não contar a despesa duas vezes.
+- Se a soma lida não bater com o total impresso, a tela avisa a diferença.
+
+O leitor é genérico e ainda não foi calibrado com faturas reais de cada banco. PDFs escaneados (imagem) não funcionam.
 
 ## Classificação
 
@@ -84,6 +105,10 @@ curl -X POST -H 'content-type: application/json' \
 | POST   | `/api/installments`        | Cadastra financiamento/empréstimo manualmente |
 | GET    | `/api/imports`             | Histórico de importações |
 | POST   | `/api/imports/ofx`         | Upload multipart de um ou mais OFX (campo `file`) |
+| POST   | `/api/imports/card-pdf`    | Fatura em PDF: `file` + `account_id` ou `card_name`, `due_date` opcional |
+| GET    | `/api/card-statements`     | Faturas importadas e pagamento conciliado |
+| GET    | `/api/summary?month=AAAA-MM` | Receitas, despesas e quebras por categoria/centro de custo |
+| GET    | `/api/summary/months?until=AAAA-MM&count=12` | Série mensal de receitas e despesas |
 
 Valores são sempre em centavos (inteiros); negativo = saída.
 
@@ -91,4 +116,5 @@ Valores são sempre em centavos (inteiros); negativo = saída.
 
 ```sh
 cd backend && cargo test
+cd frontend && npm run typecheck
 ```

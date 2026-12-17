@@ -279,3 +279,34 @@ async fn rules_classify_without_overwriting_manual() {
     assert_eq!(v["updated"], 2);
     assert_eq!(get(&app, "/api/transactions?classified_by=manual").await["total"], 3);
 }
+
+#[tokio::test]
+async fn summary_excludes_card_payments_and_nets_refunds() {
+    let app = kakeibo::app(kakeibo::db::open_in_memory().unwrap(), None);
+    let checking = "OFXHEADER:100\nDATA:OFXSGML\n\n<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL\
+<BANKACCTFROM><BANKID>0341<BRANCHID>1<ACCTID>1<ACCTTYPE>CHECKING</BANKACCTFROM><BANKTRANLIST>\
+<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261205<TRNAMT>10000.00<FITID>1<MEMO>SALARIO</STMTTRN>\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261210<TRNAMT>-900.00<FITID>2<MEMO>PAG FATURA ITAU CARTAO</STMTTRN>\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261211<TRNAMT>-100.00<FITID>3<MEMO>PADARIA</STMTTRN>\
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>";
+    let card = "OFXHEADER:100\nDATA:OFXSGML\n\n<OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS><CURDEF>BRL\
+<CCACCTFROM><ACCTID>4111</CCACCTFROM><BANKTRANLIST>\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261202<TRNAMT>-500.00<FITID>a<MEMO>LOJA</STMTTRN>\
+<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261203<TRNAMT>50.00<FITID>b<MEMO>ESTORNO LOJA</STMTTRN>\
+<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261210<TRNAMT>900.00<FITID>c<MEMO>PAGAMENTO RECEBIDO</STMTTRN>\
+</BANKTRANLIST></CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>";
+    let (_, v) = call(&app, upload(checking)).await;
+    assert_eq!(v[0]["auto_classified"], 1, "PAG FATURA cai na regra padrão");
+    let (_, v) = call(&app, upload(card)).await;
+    assert_eq!(v[0]["auto_classified"], 1, "PAGAMENTO RECEBIDO no cartão");
+
+    let s = get(&app, "/api/summary?month=2026-12").await;
+    assert_eq!(s["income_cents"], 1_000_000);
+    assert_eq!(s["expense_cents"], 55_000, "padaria 100 + loja 500 - estorno 50");
+    assert_eq!(s["transfer_cents"], 180_000);
+    assert_eq!(s["balance_cents"], 945_000);
+
+    let m = get(&app, "/api/summary/months?until=2026-12&count=2").await;
+    assert_eq!(m[0]["month"], "2026-11");
+    assert_eq!(m[1]["expense_cents"], 55_000);
+}
