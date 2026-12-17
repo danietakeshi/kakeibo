@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Lookups } from "../App";
-import { api, currentMonth, fmtDate, money, type Transaction } from "../api";
+import { api, fmtDate, latestMonth, money, type Transaction } from "../api";
 import { CategorySelect, CostCenterSelect } from "../components/Selects";
 
 const PAGE = 100;
@@ -17,7 +17,11 @@ const lastDay = (m: string) => {
 
 export function Transactions({ ctx }: { ctx: Lookups }) {
   const initial = hashParams();
-  const [month, setMonth] = useState(initial.get("month") ?? currentMonth());
+  // Sem mês na URL, abre no mês do lançamento mais recente (null = descobrindo).
+  const [month, setMonth] = useState<string | null>(initial.has("month") ? initial.get("month")! : null);
+  useEffect(() => {
+    if (month === null) latestMonth().then(setMonth);
+  }, [month]);
   const [accountId, setAccountId] = useState<number | null>(null);
   const [categoryId, setCategoryId] = useState<number | null>(initial.get("category_id") ? Number(initial.get("category_id")) : null);
   const [costCenterId, setCostCenterId] = useState<number | null>(
@@ -33,6 +37,7 @@ export function Transactions({ ctx }: { ctx: Lookups }) {
   const [msg, setMsg] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   const load = useCallback(async () => {
+    if (month === null) return;
     try {
       const res = await api.transactions({
         from: month ? `${month}-01` : undefined,
@@ -112,7 +117,12 @@ export function Transactions({ ctx }: { ctx: Lookups }) {
       </div>
 
       <div className="filters">
-        <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} title="Mês (vazio = todos)" />
+        <input type="month" value={month ?? ""} onChange={(e) => setMonth(e.target.value)} title="Mês (vazio = todos)" />
+        {month && (
+          <button onClick={() => setMonth("")} title="Mostrar todos os meses">
+            Todos os meses
+          </button>
+        )}
         <select value={accountId ?? ""} onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : null)}>
           <option value="">Todas as contas</option>
           {ctx.accounts.map((a) => (

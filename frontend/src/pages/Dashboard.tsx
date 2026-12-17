@@ -1,15 +1,19 @@
 import { useEffect, useState } from "react";
 import type { Lookups } from "../App";
-import { api, currentMonth, money, monthLabel, shiftMonth, type MonthPoint, type Slice, type Summary } from "../api";
+import { api, latestMonth, money, monthLabel, shiftMonth, type MonthPoint, type Slice, type Summary } from "../api";
 
 export function Dashboard({ ctx }: { ctx: Lookups }) {
-  const [month, setMonth] = useState(currentMonth);
+  const [month, setMonth] = useState<string | null>(null);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [series, setSeries] = useState<MonthPoint[]>([]);
   const [view, setView] = useState<"category" | "subcategory" | "cost_center">("category");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (month === null) {
+      latestMonth().then(setMonth);
+      return;
+    }
     Promise.all([api.summary(month), api.months(month, 12)])
       .then(([s, m]) => {
         setSummary(s);
@@ -18,6 +22,8 @@ export function Dashboard({ ctx }: { ctx: Lookups }) {
       })
       .catch((e) => setError(e.message));
   }, [month, ctx.categories]);
+
+  if (month === null) return <section><h1>Painel</h1></section>;
 
   const slices =
     summary &&

@@ -81,7 +81,10 @@ export function Import({ ctx }: { ctx: Lookups }) {
               {ofxResult.map((l) => (
                 <div key={l}>{l}</div>
               ))}
-              <a href="#transacoes?classified_by=none">Classificar o que ficou sem categoria →</a>
+              <div>
+                <a href="#transacoes?month=">Ver todas as transações →</a> ·{" "}
+                <a href="#transacoes?month=&classified_by=none">Classificar o que ficou sem categoria →</a>
+              </div>
             </div>
           )}
         </div>

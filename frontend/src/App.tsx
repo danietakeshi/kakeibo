@@ -31,6 +31,7 @@ const pageFromHash = (): Page => {
 
 export function App() {
   const [page, setPage] = useState<Page>(pageFromHash);
+  const [hash, setHash] = useState(location.hash);
   const [lookups, setLookups] = useState<Omit<Lookups, "reload">>({ accounts: [], categories: [], costCenters: [] });
   const [error, setError] = useState<string | null>(null);
 
@@ -46,7 +47,10 @@ export function App() {
 
   useEffect(() => {
     reload();
-    const onHash = () => setPage(pageFromHash());
+    const onHash = () => {
+      setPage(pageFromHash());
+      setHash(location.hash);
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, [reload]);
@@ -70,7 +74,7 @@ export function App() {
       <main>
         {error && <div className="alert error">{error}</div>}
         {page === "painel" && <Dashboard ctx={ctx} />}
-        {page === "transacoes" && <Transactions ctx={ctx} />}
+        {page === "transacoes" && <Transactions key={hash} ctx={ctx} />}
         {page === "regras" && <Rules ctx={ctx} />}
         {page === "parcelamentos" && <Installments ctx={ctx} />}
         {page === "importar" && <Import ctx={ctx} />}

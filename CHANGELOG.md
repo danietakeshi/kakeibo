@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4 — 2026-12-17
+
+- Painel e Transações abrem no mês do lançamento mais recente, e não no mês atual. Extratos de meses anteriores não ficam mais "escondidos" depois da importação.
+- Botão "Todos os meses" em Transações e links para ver tudo logo após importar.
+
 ## 0.1.3 — 2026-12-17
 
 - **Um executável só:** a interface vai embutida no `kakeibo.exe`; dá para copiar o arquivo para qualquer pasta.

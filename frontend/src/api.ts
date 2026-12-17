@@ -202,6 +202,16 @@ export const fmtDate = (iso: string) => {
 
 export const currentMonth = () => new Date().toISOString().slice(0, 7);
 
+/** Mês do lançamento mais recente (ou o mês atual, se não houver dados). */
+export const latestMonth = async () => {
+  try {
+    const r = await api.transactions({ limit: 1 });
+    return r.items[0]?.posted_at.slice(0, 7) ?? currentMonth();
+  } catch {
+    return currentMonth();
+  }
+};
+
 export const monthLabel = (m: string) => {
   const [y, mm] = m.split("-").map(Number);
   return new Date(y, mm - 1, 1).toLocaleDateString("pt-BR", { month: "short", year: "2-digit" });
