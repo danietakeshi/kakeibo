@@ -1,0 +1,11 @@
+/backend/target/
+/backend/data/
+*.db
+*.db-wal
+*.db-shm
+# Extratos e faturas reais nunca entram no repositório
+*.ofx
+*.OFX
+*.pdf
+node_modules/
+/frontend/dist/
