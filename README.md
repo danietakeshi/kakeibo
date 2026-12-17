@@ -14,34 +14,43 @@ Backend em Rust (Axum + SQLite) que roda na sua máquina; frontend em TypeScript
 
 Próximos passos: investimentos (fase 2), login para acesso pela rede, layouts específicos de fatura conforme os PDFs reais.
 
-## Como rodar
+## Instalar e usar (Windows)
+
+1. Baixe o `kakeibo.exe` da [última release](https://github.com/danietakeshi/kakeibo/releases/latest) ou, a cada push, em **Actions → build → Artifacts → kakeibo-windows**.
+2. Coloque o arquivo onde quiser (ex.: `C:\Programas\Kakeibo\`) e dê dois cliques. O navegador abre em `http://127.0.0.1:7878`.
+3. Para encerrar, feche a janela preta do Kakeibo.
+
+Seus dados ficam em `%APPDATA%\Kakeibo\kakeibo.db`. **Faça backup desse arquivo.** Na primeira vez o Windows pode mostrar o aviso do SmartScreen ("Executar assim mesmo"), porque o executável não é assinado.
+
+Configurações opcionais (variáveis de ambiente):
+
+| Variável             | Padrão                          | Uso |
+|----------------------|---------------------------------|-----|
+| `KAKEIBO_BIND`       | `127.0.0.1:7878`                | `0.0.0.0:7878` para acessar de outros aparelhos da rede |
+| `KAKEIBO_DB`         | `%APPDATA%\Kakeibo\kakeibo.db`  | Outro caminho para o banco |
+| `KAKEIBO_NO_BROWSER` | —                               | Qualquer valor: não abre o navegador ao iniciar (ou use `--no-browser`) |
+| `KAKEIBO_STATIC`     | —                               | Servir a interface de uma pasta (desenvolvimento) |
+
+Exemplo para liberar na rede de casa (PowerShell): `$env:KAKEIBO_BIND="0.0.0.0:7878"; .\kakeibo.exe`. O Windows vai pedir para liberar a porta no firewall.
+
+> Atenção: ainda não há login. Só exponha na rede de casa, nunca na internet.
+
+## Compilar a partir do código
 
 Requer [Rust](https://rustup.rs) e [Node.js](https://nodejs.org) 20+.
 
 ```sh
-# 1. Compilar a interface (só na primeira vez e quando ela mudar)
 cd frontend
 npm install
-npm run build
+npm run build          # a interface precisa ser compilada antes do backend
 
-# 2. Subir o servidor
 cd ../backend
-cargo run --release
+cargo build --release  # gera target/release/kakeibo(.exe) com a interface embutida
 ```
 
-Abra `http://127.0.0.1:7878`. Variáveis de ambiente:
+Para desenvolver a interface com recarga automática: rode o backend (`cargo run`) e, em `frontend/`, `npm run dev` (abre em `http://localhost:5173`).
 
-| Variável         | Padrão              | Uso                                                        |
-|------------------|---------------------|------------------------------------------------------------|
-| `KAKEIBO_BIND`   | `127.0.0.1:7878`    | Use `0.0.0.0:7878` para acessar de outros aparelhos da rede |
-| `KAKEIBO_DB`     | `data/kakeibo.db`   | Caminho do banco SQLite (faça backup deste arquivo)        |
-| `KAKEIBO_STATIC` | `../frontend/dist`  | Pasta da interface compilada                               |
-
-No Windows (PowerShell): `$env:KAKEIBO_BIND="0.0.0.0:7878"; cargo run --release`. O Windows vai pedir para liberar a porta no firewall.
-
-> Atenção: ainda não há login. Só exponha na rede de casa, nunca na internet.
-
-Para desenvolver a interface com recarga automática: deixe o backend rodando e use `npm run dev` em `frontend/` (abre em `http://localhost:5173`).
+Para gerar uma release com o executável: crie a tag `vX.Y.Z` no GitHub (Releases → Draft a new release). O workflow `build` compila e anexa o `kakeibo.exe`.
 
 ## Importar um extrato OFX
 

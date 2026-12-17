@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3 — 2026-12-17
+
+- **Um executável só:** a interface vai embutida no `kakeibo.exe`; dá para copiar o arquivo para qualquer pasta.
+- Banco de dados em local fixo: `%APPDATA%\Kakeibo\kakeibo.db` no Windows. Quem usava `data\kakeibo.db` tem o banco copiado automaticamente na primeira execução (o arquivo antigo fica como backup).
+- Abre o navegador sozinho ao iniciar; se o Kakeibo já estiver aberto, só abre o navegador de novo.
+- Build automático no GitHub Actions: testes e `kakeibo.exe` a cada push, e release com o executável a cada tag `v*`.
+
 ## 0.1.2 — 2026-12-17
 
 - Leitor da fatura BTG Pactual (valor antes da descrição, data "21 Out", compras em dólar convertidas, parcelas "(5/10)").
