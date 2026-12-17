@@ -52,23 +52,11 @@ async fn import_classify_and_installments_flow() {
     assert_eq!(v[0]["inserted"], 0);
     assert_eq!(v[0]["skipped_duplicates"], 2);
 
-    let (s, cat) = call(
-        &app,
-        json_req("POST", "/api/categories", json!({"name": "Dívidas"})),
-    )
-    .await;
+    let (s, cat) = call(&app, json_req("POST", "/api/categories", json!({"name": "Cartões"}))).await;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, _) = call(
-        &app,
-        json_req("POST", "/api/categories", json!({"name": "dívidas"})),
-    )
-    .await;
+    let (s, _) = call(&app, json_req("POST", "/api/categories", json!({"name": "cartões"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (_, cc) = call(
-        &app,
-        json_req("POST", "/api/cost-centers", json!({"name": "Pessoal"})),
-    )
-    .await;
+    let (_, cc) = call(&app, json_req("POST", "/api/cost-centers", json!({"name": "Pessoal"}))).await;
 
     let (_, page) = call(
         &app,
@@ -108,13 +96,7 @@ async fn import_classify_and_installments_flow() {
     .await;
     assert_eq!(page["total"], 1);
 
-    let (_, plans) = call(
-        &app,
-        Request::get("/api/installments")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (_, plans) = call(&app, Request::get("/api/installments").body(Body::empty()).unwrap()).await;
     let p = &plans[0];
     assert_eq!(p["kind"], "loan");
     assert_eq!(p["start_month"], "2026-06");
@@ -141,4 +123,159 @@ async fn rejects_invalid_ofx() {
     let (s, v) = call(&app, upload("isto não é ofx")).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(v["error"].as_str().unwrap().contains("OFX"));
+}
+
+async fn get(app: &axum::Router, uri: &str) -> Value {
+    call(app, Request::get(uri).body(Body::empty()).unwrap()).await.1
+}
+
+fn category_id(cats: &Value, name: &str) -> i64 {
+    cats.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap()["id"]
+        .as_i64()
+        .unwrap()
+}
+
+const ITAU: &str = "OFXHEADER:100\nDATA:OFXSGML\n\n<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>BRL\
+<BANKACCTFROM><BANKID>0341<BRANCHID>1<ACCTID>99887<ACCTTYPE>CHECKING</BANKACCTFROM><BANKTRANLIST>\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261201<TRNAMT>-45.90<FITID>1<MEMO>IFOOD *RESTAURANTE</STMTTRN>\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261202<TRNAMT>-60.00<FITID>2<MEMO>IFOOD *MERCADO</STMTTRN>\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261203<TRNAMT>-23.10<FITID>3<MEMO>UBER *TRIP</STMTTRN>\
+<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261205<TRNAMT>9000.00<FITID>4<MEMO>SALARIO EMPRESA X</STMTTRN>\
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>";
+
+#[tokio::test]
+async fn rules_classify_without_overwriting_manual() {
+    let app = kakeibo::app(kakeibo::db::open_in_memory().unwrap(), None);
+    let cats = get(&app, "/api/categories").await;
+    let delivery = category_id(&cats, "Restaurantes e delivery");
+    let transporte = category_id(&cats, "Apps e táxi");
+    let salario = category_id(&cats, "Salário");
+    let (_, pessoal) = call(&app, json_req("POST", "/api/cost-centers", json!({"name": "Pessoal"}))).await;
+    let pessoal = pessoal["id"].as_i64().unwrap();
+
+    // Regra criada antes do import: aplicada no import.
+    let (s, v) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/rules",
+            json!({"pattern": "ifood", "category_id": delivery}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (_, v) = call(&app, upload(ITAU)).await;
+    assert_eq!(v[0]["auto_classified"], 2);
+
+    // Classificação manual da corrida de Uber em outra categoria.
+    let page = get(&app, "/api/transactions?q=UBER").await;
+    let uber = page["items"][0]["id"].as_i64().unwrap();
+    let (s, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!("/api/transactions/{uber}"),
+            json!({"category_id": salario}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Preview: a regra de Uber pega 1, e ela é manual.
+    let (_, pv) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/rules/preview",
+            json!({"match_type": "regex", "pattern": "^UBER", "category_id": transporte}),
+        ),
+    )
+    .await;
+    assert_eq!(pv["matched"], 1);
+    assert_eq!(pv["manual_kept"], 1);
+
+    // Criar a regra não sobrescreve o manual.
+    call(
+        &app,
+        json_req(
+            "POST",
+            "/api/rules",
+            json!({"match_type": "regex", "pattern": "^UBER", "category_id": transporte}),
+        ),
+    )
+    .await;
+    let page = get(&app, "/api/transactions?q=UBER").await;
+    assert_eq!(page["items"][0]["category_id"], salario);
+    assert_eq!(page["items"][0]["classified_by"], "manual");
+
+    // Regra só de centro de custo (débitos) complementa as de categoria.
+    let (_, r) = call(&app, json_req("POST", "/api/rules", json!({"pattern": "*", "match_type": "regex", "direction": "debit", "cost_center_id": pessoal, "priority": 500}))).await;
+    assert_eq!(r["error"].as_str().map(|e| e.contains("regular")), Some(true), "{r}");
+    let (_, r) = call(&app, json_req("POST", "/api/rules", json!({"pattern": ".", "match_type": "regex", "direction": "debit", "cost_center_id": pessoal, "priority": 500}))).await;
+    let cc_rule = r["id"].as_i64().unwrap();
+    let page = get(&app, "/api/transactions?q=IFOOD").await;
+    for t in page["items"].as_array().unwrap() {
+        assert_eq!(t["category_id"], delivery);
+        assert_eq!(t["cost_center_id"], pessoal);
+        assert_eq!(t["classified_by"], "rule");
+    }
+    // Salário (crédito) continua sem classificação.
+    assert_eq!(get(&app, "/api/transactions?classified_by=none").await["total"], 1);
+
+    // Editar a regra do iFood para "MERCADO" reclassifica as automáticas.
+    let rules = get(&app, "/api/rules").await;
+    let ifood = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["pattern"] == "ifood")
+        .unwrap();
+    assert_eq!(ifood["applied_count"], 2);
+    let id = ifood["id"].as_i64().unwrap();
+    let (s, _) = call(
+        &app,
+        json_req(
+            "PATCH",
+            &format!("/api/rules/{id}"),
+            json!({"pattern": "ifood *restaurante", "category_id": delivery}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let page = get(&app, "/api/transactions?q=MERCADO").await;
+    assert_eq!(page["items"][0]["category_id"], Value::Null);
+    assert_eq!(page["items"][0]["cost_center_id"], pessoal);
+
+    // Apagar a regra de centro de custo limpa o que só ela classificava.
+    call(
+        &app,
+        Request::delete(format!("/api/rules/{cc_rule}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let page = get(&app, "/api/transactions?q=MERCADO").await;
+    assert_eq!(page["items"][0]["classified_by"], Value::Null);
+
+    // Lote manual.
+    let none = get(&app, "/api/transactions?classified_by=none").await;
+    let ids: Vec<i64> = none["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let (s, v) = call(
+        &app,
+        json_req(
+            "POST",
+            "/api/transactions/bulk",
+            json!({"ids": ids, "cost_center_id": pessoal}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["updated"], 2);
+    assert_eq!(get(&app, "/api/transactions?classified_by=manual").await["total"], 3);
 }

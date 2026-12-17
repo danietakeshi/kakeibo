@@ -2,6 +2,7 @@
 
 use crate::installments;
 use crate::ofx::{self, OfxStatement, StatementKind};
+use crate::rules;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -13,6 +14,8 @@ pub struct ImportSummary {
     pub statements: Vec<StatementSummary>,
     pub inserted: usize,
     pub skipped_duplicates: usize,
+    /// Transações novas classificadas automaticamente por regra.
+    pub auto_classified: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,16 +53,11 @@ pub fn institution_name(bank_code: Option<&str>, org: Option<&str>) -> Option<St
         Some("77") => Some("Inter"),
         _ => None,
     };
-    known
-        .map(str::to_string)
-        .or_else(|| org.map(str::to_string))
+    known.map(str::to_string).or_else(|| org.map(str::to_string))
 }
 
 fn normalize(s: &str) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_uppercase()
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
 }
 
 /// Chave de deduplicação: hash dos campos estáveis da transação mais um
@@ -80,10 +78,7 @@ fn dedup_base(t: &ofx::OfxTransaction) -> String {
     hex::encode(h.finalize())
 }
 
-fn find_or_create_account(
-    conn: &Connection,
-    st: &OfxStatement,
-) -> rusqlite::Result<(i64, String, bool)> {
+fn find_or_create_account(conn: &Connection, st: &OfxStatement) -> rusqlite::Result<(i64, String, bool)> {
     let kind = match st.kind {
         StatementKind::CreditCard => "credit_card",
         StatementKind::Bank => match st.account.account_type.as_deref() {
@@ -117,12 +112,7 @@ fn find_or_create_account(
         "savings" => "Poupança",
         _ => "Conta",
     };
-    let name = format!(
-        "{} {} {}",
-        institution.as_deref().unwrap_or("Banco"),
-        label,
-        suffix
-    );
+    let name = format!("{} {} {}", institution.as_deref().unwrap_or("Banco"), label, suffix);
     conn.execute(
         "INSERT INTO accounts (name, institution, bank_code, branch, account_number, kind) VALUES (?1,?2,?3,?4,?5,?6)",
         params![name, institution, bank_code, st.account.branch_id, number, kind],
@@ -182,11 +172,7 @@ fn link_installment(
 }
 
 /// Importa um arquivo OFX inteiro numa única transação do banco.
-pub fn import_ofx(
-    conn: &mut Connection,
-    filename: Option<&str>,
-    bytes: &[u8],
-) -> Result<ImportSummary, ImportError> {
+pub fn import_ofx(conn: &mut Connection, filename: Option<&str>, bytes: &[u8]) -> Result<ImportSummary, ImportError> {
     let statements = ofx::parse(bytes)?;
     let file_hash = hex::encode(Sha256::digest(bytes));
     let tx = conn.transaction()?;
@@ -257,12 +243,14 @@ pub fn import_ofx(
         "UPDATE imports SET inserted=?1, skipped=?2 WHERE id=?3",
         params![inserted as i64, skipped as i64, import_id],
     )?;
+    let auto = rules::apply(&tx, rules::Scope::Import(import_id))?;
     tx.commit()?;
     Ok(ImportSummary {
         import_id,
         statements: summaries,
         inserted,
         skipped_duplicates: skipped,
+        auto_classified: auto.classified,
     })
 }
 

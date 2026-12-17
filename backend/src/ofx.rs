@@ -253,9 +253,7 @@ pub fn parse_amount_cents(s: &str) -> Result<i64, OfxError> {
     if int_part.is_empty() && frac_part.is_empty() {
         return Err(err());
     }
-    if !int_part.chars().all(|c| c.is_ascii_digit())
-        || !frac_part.chars().all(|c| c.is_ascii_digit())
-    {
+    if !int_part.chars().all(|c| c.is_ascii_digit()) || !frac_part.chars().all(|c| c.is_ascii_digit()) {
         return Err(err());
     }
     let int: i64 = if int_part.is_empty() {
@@ -277,9 +275,7 @@ fn parse_transaction(node: &Node) -> Result<OfxTransaction, OfxError> {
         .value_of("DTPOSTED")
         .or_else(|| node.value_of("DTUSER"))
         .ok_or(OfxError::MissingField("DTPOSTED"))?;
-    let amount = node
-        .value_of("TRNAMT")
-        .ok_or(OfxError::MissingField("TRNAMT"))?;
+    let amount = node.value_of("TRNAMT").ok_or(OfxError::MissingField("TRNAMT"))?;
     Ok(OfxTransaction {
         trn_type: node.value_of("TRNTYPE"),
         posted: parse_date(&posted)?,
@@ -291,11 +287,7 @@ fn parse_transaction(node: &Node) -> Result<OfxTransaction, OfxError> {
     })
 }
 
-fn parse_statement(
-    root: &Node,
-    stmt: &Node,
-    kind: StatementKind,
-) -> Result<OfxStatement, OfxError> {
+fn parse_statement(root: &Node, stmt: &Node, kind: StatementKind) -> Result<OfxStatement, OfxError> {
     let account = match kind {
         StatementKind::Bank => {
             let a = stmt
@@ -304,9 +296,7 @@ fn parse_statement(
             OfxAccount {
                 bank_id: a.value_of("BANKID"),
                 branch_id: a.value_of("BRANCHID"),
-                account_id: a
-                    .value_of("ACCTID")
-                    .ok_or(OfxError::MissingField("ACCTID"))?,
+                account_id: a.value_of("ACCTID").ok_or(OfxError::MissingField("ACCTID"))?,
                 account_type: a.value_of("ACCTTYPE"),
             }
         }
@@ -317,9 +307,7 @@ fn parse_statement(
             OfxAccount {
                 bank_id: None,
                 branch_id: None,
-                account_id: a
-                    .value_of("ACCTID")
-                    .ok_or(OfxError::MissingField("ACCTID"))?,
+                account_id: a.value_of("ACCTID").ok_or(OfxError::MissingField("ACCTID"))?,
                 account_type: None,
             }
         }

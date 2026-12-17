@@ -5,6 +5,7 @@ pub mod db;
 pub mod import;
 pub mod installments;
 pub mod ofx;
+pub mod rules;
 
 use axum::Router;
 use std::path::PathBuf;

@@ -14,11 +14,9 @@ pub struct Detected {
 }
 
 static WITH_KEYWORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:PARC(?:ELA)?|PRESTACAO|PREST)\.?\s*(\d{1,3})\s*(?:/|DE)\s*(\d{1,3})\b")
-        .unwrap()
+    Regex::new(r"(?i)\b(?:PARC(?:ELA)?|PRESTACAO|PREST)\.?\s*(\d{1,3})\s*(?:/|DE)\s*(\d{1,3})\b").unwrap()
 });
-static TRAILING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s(\d{1,2})/(\d{1,2})\s*$").unwrap());
+static TRAILING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s(\d{1,2})/(\d{1,2})\s*$").unwrap());
 
 /// Procura um padrão de parcela. O padrão "nn/mm" sem palavra-chave só é
 /// aceito no fim da descrição e em cartão de crédito, para não confundir
@@ -39,11 +37,7 @@ pub fn detect(description: &str, is_credit_card: bool) -> Option<Detected> {
     base.push_str(&description[..m.start()]);
     base.push(' ');
     base.push_str(&description[m.end()..]);
-    let base_description = base
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_uppercase();
+    let base_description = base.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
     if base_description.is_empty() {
         return None;
     }

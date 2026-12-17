@@ -4,7 +4,8 @@ use rusqlite::Connection;
 use std::path::Path;
 
 /// Cada item é uma migração; a posição + 1 vira o `user_version` do SQLite.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE accounts (
     id              INTEGER PRIMARY KEY,
     name            TEXT NOT NULL,
@@ -77,13 +78,74 @@ CREATE TABLE transactions (
 CREATE INDEX idx_transactions_posted ON transactions(posted_at);
 CREATE INDEX idx_transactions_category ON transactions(category_id);
 CREATE INDEX idx_transactions_cost_center ON transactions(cost_center_id);
-"#];
+"#,
+    // 2: regras de classificação, origem da classificação e categorias padrão
+    r#"
+ALTER TABLE transactions ADD COLUMN classified_by TEXT CHECK (classified_by IN ('rule','manual'));
+ALTER TABLE transactions ADD COLUMN rule_id INTEGER REFERENCES classification_rules(id) ON DELETE SET NULL;
+
+CREATE TABLE classification_rules (
+    id              INTEGER PRIMARY KEY,
+    name            TEXT,
+    priority        INTEGER NOT NULL DEFAULT 100,   -- menor = avaliada antes
+    match_type      TEXT NOT NULL CHECK (match_type IN ('contains','starts_with','equals','regex')),
+    pattern         TEXT NOT NULL,
+    account_id      INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+    direction       TEXT NOT NULL DEFAULT 'any' CHECK (direction IN ('any','debit','credit')),
+    min_amount_cents INTEGER,                        -- valor absoluto
+    max_amount_cents INTEGER,
+    category_id     INTEGER REFERENCES categories(id) ON DELETE CASCADE,
+    cost_center_id  INTEGER REFERENCES cost_centers(id) ON DELETE CASCADE,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK (category_id IS NOT NULL OR cost_center_id IS NOT NULL)
+);
+
+UPDATE transactions SET classified_by = 'manual'
+ WHERE category_id IS NOT NULL OR cost_center_id IS NOT NULL;
+
+INSERT INTO categories (name, kind) SELECT v.name, v.kind FROM (
+    SELECT 'Moradia' AS name, 'expense' AS kind UNION ALL
+    SELECT 'Alimentação', 'expense' UNION ALL
+    SELECT 'Transporte', 'expense' UNION ALL
+    SELECT 'Saúde', 'expense' UNION ALL
+    SELECT 'Educação', 'expense' UNION ALL
+    SELECT 'Lazer', 'expense' UNION ALL
+    SELECT 'Compras', 'expense' UNION ALL
+    SELECT 'Assinaturas', 'expense' UNION ALL
+    SELECT 'Contas e serviços', 'expense' UNION ALL
+    SELECT 'Impostos e taxas', 'expense' UNION ALL
+    SELECT 'Dívidas', 'expense' UNION ALL
+    SELECT 'Salário', 'income' UNION ALL
+    SELECT 'Outras receitas', 'income' UNION ALL
+    SELECT 'Transferência entre contas', 'transfer' UNION ALL
+    SELECT 'Pagamento de fatura', 'transfer' UNION ALL
+    SELECT 'Aplicação / resgate', 'transfer'
+) v WHERE NOT EXISTS (SELECT 1 FROM categories);
+
+INSERT INTO categories (name, parent_id, kind)
+SELECT v.name, p.id, 'expense' FROM (
+    SELECT 'Alimentação' AS parent, 'Supermercado' AS name UNION ALL
+    SELECT 'Alimentação', 'Restaurantes e delivery' UNION ALL
+    SELECT 'Transporte', 'Combustível' UNION ALL
+    SELECT 'Transporte', 'Apps e táxi' UNION ALL
+    SELECT 'Moradia', 'Aluguel / condomínio' UNION ALL
+    SELECT 'Moradia', 'Energia, água e gás' UNION ALL
+    SELECT 'Dívidas', 'Empréstimos' UNION ALL
+    SELECT 'Dívidas', 'Financiamentos' UNION ALL
+    SELECT 'Dívidas', 'Juros e encargos'
+) v JOIN categories p ON p.name = v.parent AND p.parent_id IS NULL
+WHERE (SELECT COUNT(*) FROM categories WHERE parent_id IS NOT NULL) = 0
+  AND (SELECT COUNT(*) FROM categories) = 16;
+"#,
+];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        && !dir.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let conn = Connection::open(path)?;
     init(conn)
 }
@@ -99,8 +161,7 @@ fn init(mut conn: Connection) -> rusqlite::Result<Connection> {
 }
 
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
-    let current: usize =
-        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+    let current: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
@@ -119,9 +180,7 @@ mod tests {
         let path = dir.path().join("k.db");
         drop(super::open(&path).unwrap());
         let conn = super::open(&path).unwrap();
-        let v: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v as usize, super::MIGRATIONS.len());
     }
 }
